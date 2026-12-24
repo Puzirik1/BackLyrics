@@ -1,0 +1,2120 @@
+import difflib
+import json
+import math
+import os
+import re
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from bisect import bisect_right
+from typing import Any, List, Optional, Tuple
+
+from android.graphics import Typeface
+from android.text import SpannableStringBuilder, Spanned, TextUtils
+from android.text.style import AbsoluteSizeSpan, ForegroundColorSpan, StyleSpan
+from android.view import Gravity, MotionEvent, View
+from android.widget import FrameLayout, TextView
+
+from android_utils import copy_to_clipboard, run_on_ui_thread
+from base_plugin import BasePlugin
+from client_utils import get_last_fragment, run_on_queue
+from org.telegram.messenger import AndroidUtilities, ApplicationLoader, MediaController
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Input, Selector, Switch, Text
+
+__id__ = "backlyrics"
+__name__ = "BackLyrics"
+__description__ = "Синхронный текст песни на фоне чата и в панели плеера.\n\nОбязательно нужен плагин music_actions.plugin.\nВся инструкция по работе — в Telegram-канале @Puzirik_Plugin."
+__author__ = "@Puzirik_Plugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+
+LRCLIB = "https://lrclib.net/api"
+CHAT_CLASS = "org.telegram.ui.ChatActivity"
+DIALOGS_CLASS = "org.telegram.ui.DialogsActivity"  # список чатов: там тоже есть панель плеера
+RV = "androidx.recyclerview.widget.RecyclerView"
+TV = "android.widget.TextView"
+FL = "android.widget.FrameLayout"
+CONTEXT_VIEW = "FragmentContextView"
+FCV_FULL = "org.telegram.ui.Components.FragmentContextView"
+
+# период опроса, мс: чем меньше работы, тем реже
+ACTIVE_LETTER_MS = 70
+ACTIVE_WORD_MS = 120
+PAUSED_MS = 250
+IDLE_MS = 500
+NO_CHAT_MS = 700
+BACKGROUND_MS = 1500  # тг не на экране: показывать нечего, только ждём возвращения
+DIM_CUR = 110  # яркость ещё не «загоревшейся» части текущей строки
+HALF_BEFORE = 3
+HALF_AFTER = 4
+GRADIENT_W = 3.0  # ширина мягкой границы в символах
+CACHE_LIMIT = 64  # треков в кеше текстов (в памяти)
+DISK_LIMIT = 300  # треков в сохранённых на диск текстах
+# палитра: название с цветной меткой и HEX
+PALETTE = (
+    ("⚪ Белый", "#FFFFFF"), ("🔴 Красный", "#FF453A"), ("🟠 Оранжевый", "#FF9F0A"),
+    ("🟡 Жёлтый", "#FFD60A"), ("🟢 Зелёный", "#30D158"), ("💠 Голубой", "#64D2FF"),
+    ("🔵 Синий", "#409CFF"), ("🟣 Фиолетовый", "#BF5AF2"), ("🌸 Розовый", "#FF6FB5"),
+)
+GLOW_RADIUS = (6.0, 12.0, 20.0)  # dp: мягкое, среднее, яркое
+DOTS = "● ● ●"  # проигрыш: точки загораются, пока не начнётся следующая строка
+FORCE_ALPHA_S = 0.5  # как часто продавливать прозрачность названия в панели
+FETCH_BUDGET_S = 30.0  # дольше этого поиск текста не имеет смысла: трек уже идёт
+FETCH_STUCK_S = 40.0  # поток пропал, не отдав ответа — только тогда начинаем заново
+PANEL_MISS_S = 15.0  # панель не нашлась: полный обход окна повторяем нескоро
+TRACK_RECHECK_S = 1.0  # как часто перечитывать трек, даже если его id не поменялся
+FLAG = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+
+DEFAULTS = {
+    "enabled": True,
+    "lyrics_mode": True,
+    "hold_ms": "2000",
+    "layer": 1,
+    "dim": True,
+    "panel_lyrics": True,
+    "panel_in_list": True,
+    "msg_alpha": "45",
+    "anim": True,
+    "interludes": True,
+    "fill_mode": 1,
+    "status": False,
+    "offset_ms": "0",
+    "size": "22",
+    "color": "#FFFFFF",
+    "palette": 0,
+    "glow": False,
+    "glow_power": 1,
+    "glow_color": 0,
+}
+
+_LRC_RE = re.compile(r"\[(\d+):(\d+)(?:[.:](\d+))?\](.*)")
+
+try:
+    from org.telegram.ui import LaunchActivity
+except Exception:  # на чужом форке класса может не быть
+    LaunchActivity = None
+
+try:
+    _SPANNABLE = TextView.BufferType.SPANNABLE
+except Exception:
+    _SPANNABLE = None
+
+
+# ---------- LRCLIB ----------
+
+def _http_json(url: str, errors: list):
+    """JSON или None. 404 значит «нет такого трека»; любой другой сбой пишем в errors."""
+    req = urllib.request.Request(url, headers={"User-Agent": "exteraGram-BackLyrics/0.7"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            errors.append(f"HTTP {e.code}")
+        return None
+    except Exception as e:
+        errors.append(repr(e)[:80])
+        return None
+
+
+def parse_lrc(lrc: str) -> List[Tuple[int, str]]:
+    out = []
+    for raw in lrc.splitlines():
+        m = _LRC_RE.match(raw.strip())
+        if not m:
+            continue
+        mm, ss, frac, text = m.groups()
+        ms = int(mm) * 60000 + int(ss) * 1000
+        if frac:
+            if len(frac) == 1:
+                ms += int(frac) * 100
+            elif len(frac) == 2:
+                ms += int(frac) * 10
+            else:
+                ms += int(frac[:3])
+        out.append((ms, text.strip()))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _synced(obj) -> Optional[List[Tuple[int, str]]]:
+    if not isinstance(obj, dict):
+        return None
+    lrc = obj.get("syncedLyrics")
+    if not lrc:
+        return None
+    lines = parse_lrc(lrc)
+    return lines or None
+
+
+def _norm(s: str) -> str:
+    s = (s or "").lower().replace("ё", "е")
+    s = re.sub(r"[^\w\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _ratio(a: str, b: str) -> float:
+    """Схожесть уже нормализованных строк."""
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if len(a) >= 5 and len(b) >= 5 and (a in b or b in a):
+        return 0.9
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _artist_ok(want_n: str, got: str) -> bool:
+    b = _norm(got)
+    if not want_n or not b:
+        return True  # данных нет: не придираемся
+    return want_n in b or b in want_n or difflib.SequenceMatcher(None, want_n, b).ratio() >= 0.6
+
+
+def _best_from_search(arr, dur_s: int, titles_n, artist_n: str):
+    """Берём только те результаты, что правда про этот трек: похожее название, подходящая длительность.
+    Иначе у нового трека оказался бы текст другой песни того же артиста."""
+    if not isinstance(arr, list):
+        return None
+    best, best_key = None, None
+    for o in arr:
+        lines = _synced(o)
+        if not lines:
+            continue
+        got = _norm(_clean(str(o.get("trackName") or o.get("name") or "")))
+        score = max((_ratio(t, got) for t in titles_n), default=0.0)
+        if score < 0.75:
+            continue
+        if score < 0.9 and not _artist_ok(artist_n, str(o.get("artistName") or "")):
+            continue
+        diff = 0.0
+        if dur_s and o.get("duration"):
+            try:
+                diff = abs(float(o.get("duration")) - dur_s)
+            except Exception:
+                diff = 0.0
+            if diff > 8:
+                continue
+        key = (round(-score, 2), diff)
+        if best is None or key < best_key:
+            best, best_key = lines, key
+    return best
+
+
+def _clean(s: str) -> str:
+    s = re.sub(r"\(.*?\)|\[.*?\]", " ", s)
+    s = re.sub(r"(?i)\s(feat|ft)\.?\s.*$", "", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip(" -–—")
+
+
+def _variants(artist: str, title: str):
+    seen = []
+
+    def add(a, t):
+        if t and (a, t) not in seen:
+            seen.append((a, t))
+
+    add(artist, title)
+    add(_clean(artist), _clean(title))
+    for sep in (" - ", " – ", " — "):
+        if sep in title:
+            a, t = title.split(sep, 1)
+            add(_clean(a), _clean(t))
+            add(_clean(t), _clean(a))
+    return seen
+
+
+def find_lyrics(artist: str, title: str, dur_s: int, cancel=None):
+    """Возвращает (строки или None, список сетевых ошибок). cancel() == True — трек уже сменился."""
+    errors: list = []
+    q = urllib.parse.quote
+    variants = _variants(artist, title)
+    titles = [t for _, t in variants] + [a for a, _ in variants if a != artist]
+    titles_n = [_norm(_clean(t)) for t in titles]
+    artist_n = _norm(artist)
+    for a, t in variants:
+        if cancel and cancel():
+            return None, errors
+        url = f"{LRCLIB}/get?artist_name={q(a)}&track_name={q(t)}"
+        if dur_s:
+            url += f"&duration={dur_s}"
+        lines = _synced(_http_json(url, errors))
+        if lines:
+            return lines, errors
+        if cancel and cancel():
+            return None, errors
+        lines = _best_from_search(
+            _http_json(f"{LRCLIB}/search?artist_name={q(a)}&track_name={q(t)}", errors), dur_s, titles_n, artist_n)
+        if lines:
+            return lines, errors
+        if len(errors) >= 3:  # сети явно нет, дальше не молотим
+            return None, errors
+    if cancel and cancel():
+        return None, errors
+    text = _clean(f"{artist} {title}")
+    lines = _best_from_search(_http_json(f"{LRCLIB}/search?q={q(text)}", errors), dur_s, titles_n, artist_n)
+    return lines, errors
+
+
+# ---------- helpers ----------
+
+_DENSITY = 2.0
+
+
+def _refresh_density():
+    """Плотность экрана меняется только вместе с пересозданием активити."""
+    global _DENSITY
+    try:
+        _DENSITY = float(AndroidUtilities.density)
+    except Exception:
+        pass
+
+
+_refresh_density()
+
+
+def _dp(value: float) -> int:
+    """AndroidUtilities.dp один в один, но без вызова в Java на каждый кадр."""
+    if value == 0:
+        return 0
+    return int(math.ceil(_DENSITY * value))
+
+
+def _argb(alpha: int, r: int, g: int, b: int) -> int:
+    """Color.argb без JNI: на кадр таких цветов до десятка."""
+    value = ((alpha & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
+_COLORS = {}
+
+
+def _parse_color(value: str):
+    cached = _COLORS.get(value)
+    if cached is not None:
+        return cached
+    v = (value or "").strip().lstrip("#")
+    rgb = (255, 255, 255)
+    if len(v) == 6:
+        try:
+            rgb = (int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16))
+        except ValueError:
+            pass
+    if len(_COLORS) > 16:
+        _COLORS.clear()
+    _COLORS[value] = rgb
+    return rgb
+
+
+def _to_int(value, default=0) -> int:
+    try:
+        return int(str(value).strip())
+    except Exception:
+        return default
+
+
+def _to_float(value, default=0.0) -> float:
+    try:
+        return float(str(value).strip().replace(",", "."))
+    except Exception:
+        return default
+
+
+def _app_resumed() -> bool:
+    if LaunchActivity is None:
+        return True
+    try:
+        return bool(LaunchActivity.isResumed)
+    except Exception:
+        return True
+
+
+# имя класса -> является ли он наследником искомого: цепочку суперклассов
+# обходим один раз на класс, а не на каждый узел дерева вью
+_KIND_CACHE = {}
+
+
+def _class_name(view) -> str:
+    try:
+        return str(view.getClass().getName())
+    except Exception:
+        return ""
+
+
+def _is_kind(view, name: str) -> bool:
+    key = None
+    try:
+        cls = view.getClass()
+        key = (str(cls.getName()), name)
+        cached = _KIND_CACHE.get(key)
+        if cached is not None:
+            return cached
+        found = False
+        while cls is not None:
+            if str(cls.getName()) == name:
+                found = True
+                break
+            cls = cls.getSuperclass()
+    except Exception:
+        return False
+    if len(_KIND_CACHE) > 256:
+        _KIND_CACHE.clear()
+    _KIND_CACHE[key] = found
+    return found
+
+
+def _is_instance_named(view, name: str) -> bool:
+    return _is_kind(view, name)
+
+
+def _children(root):
+    try:
+        n = int(root.getChildCount())
+    except Exception:
+        return
+    for i in range(n):
+        try:
+            yield root.getChildAt(i)
+        except Exception:
+            return
+
+
+def _collect(root, name: str, depth: int = 3):
+    """Все вложенные view указанного класса (внутрь найденных не заходим)."""
+    out = []
+    for c in _children(root):
+        if _is_kind(c, name):
+            out.append(c)
+        elif depth > 0:
+            out.extend(_collect(c, name, depth - 1))
+    return out
+
+
+def _find_views(root, needle: str, depth: int = 3):
+    """View, в имени класса которых есть needle."""
+    found = []
+    for c in _children(root):
+        if needle in _class_name(c):
+            found.append(c)
+        elif depth > 0 and not _is_kind(c, RV):
+            found.extend(_find_views(c, needle, depth - 1))
+    return found
+
+
+def _contains_recycler(view, depth: int = 2) -> bool:
+    if _is_kind(view, RV):
+        return True
+    if depth <= 0:
+        return False
+    for c in _children(view):
+        if _contains_recycler(c, depth - 1):
+            return True
+    return False
+
+
+def _texty_attr(view) -> bool:
+    """Вью с getText(): не только TextView, но и AnimatedTextView и прочие самописные."""
+    try:
+        return callable(getattr(view, "getText", None))
+    except Exception:
+        return False
+
+
+def _rect_in(root, view):
+    """Прямоугольник view в координатах root: (left, top, right, bottom) или None."""
+    left = top = 0
+    v = view
+    for _ in range(8):
+        if v is None:
+            return None
+        left += int(v.getLeft())
+        top += int(v.getTop())
+        v = v.getParent()
+        if v is not None and int(v.hashCode()) == int(root.hashCode()):
+            return left, top, left + int(view.getWidth()), top + int(view.getHeight())
+    return None
+
+
+def _visible_in(root, view) -> bool:
+    """Видна ли надпись на самом деле: сама и все контейнеры до панели видимы, не прозрачны и не нулевые."""
+    v = view
+    for step in range(8):
+        if v is None:
+            return False
+        # прозрачность самой надписи не смотрим: её гасим мы сами, пока показана строка песни
+        if int(v.getVisibility()) != 0 or (step > 0 and float(v.getAlpha()) <= 0.01):
+            return False
+        if int(v.getWidth()) <= 0 or int(v.getHeight()) <= 0:
+            return False
+        v = v.getParent()
+        if v is not None and int(v.hashCode()) == int(root.hashCode()):
+            return True
+    return False
+
+
+def _with_interludes(lines):
+    """Добавляет «● ● ●» на долгом вступлении и проигрышах, чтобы текст не «залипал» на строке."""
+    out = []
+    if lines and lines[0][0] >= 5000:
+        out.append((0, DOTS))
+    for i, (t, text) in enumerate(lines):
+        nxt = lines[i + 1][0] if i + 1 < len(lines) else None
+        if not text:
+            out.append((t, DOTS if nxt is not None and nxt - t >= 3000 else text))
+            continue
+        out.append((t, text))
+        if nxt is not None:
+            sung = 2500 + 120 * len(text)  # грубая оценка, сколько поётся строка
+            if nxt - (t + sung) >= 6000:
+                out.append((t + sung, DOTS))
+    return out
+
+
+def _cache_path() -> str:
+    folder = str(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath())
+    return os.path.join(folder, "backlyrics_cache.json")
+
+
+def _load_disk(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return {k: [(int(t), str(x)) for t, x in v] for k, v in data["items"].items() if v}
+    except Exception:  # файла ещё нет или он повреждён: начинаем с пустого
+        return {}
+
+
+_DISK_LOCK = threading.Lock()
+_DISK_SAVED = [0]  # номер последней записи: старый снимок не должен затереть новый
+
+
+def _save_disk(path: str, items: dict, seq: int):
+    with _DISK_LOCK:
+        if seq < _DISK_SAVED[0]:
+            return
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "items": items}, f, ensure_ascii=False)
+        os.replace(tmp, path)  # атомарно: при вылете не останется половина файла
+        _DISK_SAVED[0] = seq
+
+
+def _dump_tree(view, depth: int = 3, indent: int = 0, out=None, limit: int = 60):
+    """Дерево вью текстом: классы, размеры, видимость, тексты. Для диагностики."""
+    if out is None:
+        out = []
+    for c in _children(view):
+        if len(out) >= limit:
+            return out
+        try:
+            line = ("  " * (indent + 1) + f"{_class_name(c).split('.')[-1]} {int(c.getWidth())}x{int(c.getHeight())}"
+                    f"@{int(c.getLeft())},{int(c.getTop())} vis={int(c.getVisibility())} a={float(c.getAlpha()):.1f}")
+            if _is_kind(c, TV) or _texty_attr(c):
+                line += f" text={str(c.getText())[:40]!r}"
+            out.append(line)
+            if depth > 0 and not _is_kind(c, RV):
+                _dump_tree(c, depth - 1, indent + 1, out, limit)
+        except Exception:
+            continue
+    return out
+
+
+def _walk_texts(root, skip_hashes, depth: int = 6, texty: bool = False):
+    """Все непустые TextView чата, кроме списка сообщений и перечисленных view."""
+    out = []
+    for c in _children(root):
+        try:
+            if int(c.hashCode()) in skip_hashes or _is_kind(c, RV):
+                continue
+            if _is_kind(c, TV) or (texty and _texty_attr(c)):
+                out.append(c)
+            elif depth > 0:
+                out.extend(_walk_texts(c, skip_hashes, depth - 1, texty))
+        except Exception:
+            continue
+    return out
+
+
+def _name_match(text: str, names_n) -> bool:
+    """Текст совпал с названием или артистом: без регистра и знаков, допускаем вложение."""
+    t = _norm(text)
+    if not t:
+        return False
+    for n in names_n:
+        if t == n:
+            return True
+        if len(n) >= 4 and len(t) >= 4 and (n in t or t in n):
+            return True
+    return False
+
+
+def _chain(view, depth: int = 4) -> str:
+    """Классы view и его родителей: по ним видно, что это за панель."""
+    parts = []
+    v = view
+    for _ in range(depth):
+        if v is None:
+            break
+        parts.append(_class_name(v).split(".")[-1] or "?")
+        try:
+            v = v.getParent()
+        except Exception:
+            break
+    return " <- ".join(parts)
+
+
+def _panel_root(container):
+    """Вся панель плеера целиком: текст лежит во внутреннем контейнере, а нажимать надо на панель."""
+    p = container
+    for _ in range(6):
+        if p is None:
+            break
+        if _is_kind(p, FCV_FULL):
+            return p
+        try:
+            p = p.getParent()
+        except Exception:
+            break
+    return container
+
+
+def _is_list_screen(name: str) -> bool:
+    """Главный экран со списком чатов. В новых версиях он живёт внутри экрана с вкладками
+    («Чаты / Настройки / Профиль»), поэтому верхний фрагмент называется иначе, чем DialogsActivity."""
+    return name == DIALOGS_CLASS or "MainTabs" in name or name.endswith("TabsActivity")
+
+
+def _attached(view) -> bool:
+    """Отсоединённая вьюха осталась от прошлой панели: искать в ней нечего."""
+    try:
+        return bool(view.isAttachedToWindow())
+    except Exception:
+        return False
+
+
+def _container_of(tv):
+    """Ближайший FrameLayout-родитель: в него можно добавить свой TextView."""
+    p = tv.getParent()
+    for _ in range(4):
+        if p is None:
+            return None
+        if _is_kind(p, FL):
+            return p
+        p = p.getParent()
+    return None
+
+
+def _dump_children(host) -> str:
+    out = []
+    try:
+        for i, c in enumerate(_children(host)):
+            name = _class_name(c).split(".")[-1]
+            out.append(f"  {i}: {name} {int(c.getWidth())}x{int(c.getHeight())} vis={int(c.getVisibility())}")
+    except Exception as e:
+        out.append(f"  dump error {e!r}")
+    return "\n".join(out)
+
+
+def _word_lit_end(text: str, p: float) -> int:
+    """Сколько символов с начала строки уже «горит» в режиме по словам (слово целиком, резкая граница)."""
+    words = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    total = sum(e - st for st, e in words)
+    if not words or total == 0:
+        return 0
+    cum, lit = 0, 0
+    for st, e in words:
+        if p + 1e-9 >= cum / total:
+            lit = e
+        cum += e - st
+    return lit
+
+
+def _utf16_off(text: str, idx: int, wide: bool) -> int:
+    """Смещение в TextView считается в UTF-16: суррогатные пары занимают два места."""
+    if not wide:
+        return idx
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text[:idx])
+
+
+def _line_runs(text: str, p: float, rgb, mode: int, wide: bool):
+    """Цвета текущей строки как [(argb, начало, конец)] плюс ключ, по которому видно,
+    изменилась ли картинка. Спаны наружу не ставим: вызывающий решает, куда их класть."""
+    r, g, b = rgb
+    n = len(text)
+    if n == 0:
+        return (), 0
+
+    if mode == 0:  # по словам, резкая граница
+        lit = _word_lit_end(text, p)
+        off = _utf16_off(text, lit, wide)
+        total = _utf16_off(text, n, wide)
+        runs = []
+        if off > 0:
+            runs.append((_argb(255, r, g, b), 0, off))
+        if off < total:
+            runs.append((_argb(DIM_CUR, r, g, b), off, total))
+        return runs, lit
+
+    # по буквам: мягкая граница шириной GRADIENT_W символов.
+    # Край квантуем до полсимвола — глазу незаметно, а лишние перерисовки отсекает
+    edge = round(p * (n + GRADIENT_W) * 2.0) / 2.0
+    runs = []
+    off = 0
+    start = 0
+    last = -1
+    span = 255 - DIM_CUR
+    for i, ch in enumerate(text):
+        t = (edge - i) / GRADIENT_W
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        alpha = int(DIM_CUR + span * t)
+        if alpha != last:
+            if last >= 0:
+                runs.append((_argb(last, r, g, b), start, off))
+            last, start = alpha, off
+        off += 2 if (wide and ord(ch) > 0xFFFF) else 1
+    runs.append((_argb(last, r, g, b), start, off))
+    return runs, int(edge * 2)
+
+
+def _panel_block(text: str, inline):
+    """Строка для панели плеера. inline — цвета внутри текста, если живых спанов нет."""
+    sb = SpannableStringBuilder()
+    sb.append(text)
+    if inline:
+        for argb, start, end in inline:
+            sb.setSpan(ForegroundColorSpan(argb), start, end, FLAG)
+    sb.setSpan(StyleSpan(Typeface.BOLD), 0, sb.length(), FLAG)
+    return sb
+
+
+class _Painter:
+    """TextView, у которого цвет меняется спанами, без setText.
+
+    setText заставляет TextView заново мерить и верстать весь блок — на 14 кадрах
+    в секунду это самая дорогая операция плагина. ForegroundColorSpan на метрики не
+    влияет, поэтому полная замена текста нужна только при смене строки, а между
+    кадрами переставляем спаны прямо в том Spannable, который держит сам TextView
+    (setText его копирует, так что берём копию через getText).
+    """
+
+    __slots__ = ("tv", "_live", "_spans", "supported")
+
+    def __init__(self, tv):
+        self.tv = tv
+        self._live = None
+        self._spans = []
+        self.supported = None  # None — ещё не знаем, False — только setText
+
+    @property
+    def live(self) -> bool:
+        return self._live is not None
+
+    def set_text(self, sb) -> bool:
+        self._spans = []
+        self._live = None
+        if _SPANNABLE is None:
+            self.tv.setText(sb)
+            self.supported = False
+            return False
+        self.tv.setText(sb, _SPANNABLE)
+        try:
+            text = self.tv.getText()
+            if hasattr(text, "setSpan"):
+                self._live = text
+        except Exception:
+            self._live = None
+        self.supported = self._live is not None
+        return self.supported
+
+    def recolor(self, runs, base: int) -> bool:
+        live = self._live
+        if live is None:
+            return False
+        try:
+            for span in self._spans:
+                live.removeSpan(span)
+            spans = []
+            for argb, start, end in runs:
+                span = ForegroundColorSpan(argb)
+                live.setSpan(span, base + start, base + end, FLAG)
+                spans.append(span)
+            self._spans = spans
+        except Exception:
+            self._live = None
+            self._spans = []
+            return False
+        return True
+
+    def drop(self):
+        self._live = None
+        self._spans = []
+
+
+def _make_hold_listener(plugin):
+    """Нажатие на панель плеера переключает фон, удержание открывает сам плеер."""
+    from java import dynamic_proxy
+
+    class HoldListener(dynamic_proxy(View.OnTouchListener)):
+        def __init__(self):
+            super().__init__()
+            self.token = 0
+            self.fired = False
+            self.moved = False
+            self.sx = 0.0
+            self.sy = 0.0
+
+        def _fire(self, view, token):
+            if token != self.token:
+                return
+            self.fired = True
+            try:
+                view.performHapticFeedback(0)
+            except Exception:
+                pass
+            view.performClick()
+
+        def onTouch(self, view, event):
+            try:
+                action = event.getActionMasked()
+                if action == MotionEvent.ACTION_DOWN:
+                    self.token += 1
+                    self.fired = False
+                    self.moved = False
+                    self.sx, self.sy = float(event.getX()), float(event.getY())
+                    token = self.token
+                    hold = max(500, _to_int(plugin.get_setting("hold_ms", "2000"), 2000))
+                    run_on_ui_thread(lambda: self._fire(view, token), hold)
+                    return True
+                if action == MotionEvent.ACTION_MOVE:
+                    if abs(float(event.getX()) - self.sx) > 40 or abs(float(event.getY()) - self.sy) > 40:
+                        self.moved = True
+                        self.token += 1
+                    return True
+                if action == MotionEvent.ACTION_UP:
+                    self.token += 1
+                    fired, self.fired = self.fired, False
+                    if not fired and not self.moved:
+                        plugin._toggle()
+                    return True
+                if action == MotionEvent.ACTION_CANCEL:
+                    self.token += 1
+                    return True
+            except Exception:
+                pass
+            return False
+
+    return HoldListener()
+
+
+# ---------- plugin ----------
+
+class BackLyricsPlugin(BasePlugin):
+    # ----- жизненный цикл -----
+
+    def on_plugin_load(self):
+        _refresh_density()
+        self._gen = getattr(self, "_gen", 0) + 1
+        self._cfg = {}
+        self._cfg_time = 0.0
+        self._track_key = ""
+        self._lines: List[Tuple[int, str]] = []
+        self._times: List[int] = []
+        self._status = "none"
+        self._cache = {}
+        self._disk = {}
+        self._disk_path = ""
+        self._disk_ready = False
+        self._disk_seq = 0
+        self._disk_error = ""
+        self._lines_key = ""
+        self._fetch_id = 0
+        self._fetch_started = 0.0
+        self._fetch_thread = None
+        self._err_tick = False
+        self._panel_retry_at = 0.0
+        self._snap = ""
+        self._snap_at = 0.0
+        self._hook_info = []
+        self._in_chat = False
+        self._screens = []
+        self._screen_name = ""
+        self._tree = ""
+        self._tree_for = None
+        self._tree_at = 0.0
+        self._anchor = None
+        self._last_rep = None
+        self._fetch_errors = []
+        self._retry_at = 0.0
+        self._retry_n = 0
+        self._err_count = 0
+        self._last_err = ""
+        self._delay = IDLE_MS
+        # играющий трек: название и артиста читаем только при его смене
+        self._mo_key = None
+        self._mo_time = 0.0
+        self._title = ""
+        self._artist = ""
+        self._dur = 0
+        # слой на фоне чата: root = [scrim (подложка), text (строки)]
+        self._root = None
+        self._scrim = None
+        self._text = None
+        self._paint = None
+        self._host = None
+        self._layer_used = None
+        self._pos_info = ""
+        self._structure = None
+        self._paint_key = None
+        self._cur_base = 0
+        self._cur_wide = False
+        self._shown = False
+        self._last_idx = None
+        # строка в панели плеера
+        self._panel = None
+        self._panel_tv = None
+        self._panel_paint = None
+        self._panel_hidden = []
+        self._panel_state = None
+        self._panel_key = None
+        self._panel_wide = False
+        self._panel_active = False
+        self._panel_since = 0.0
+        self._panel_time = 0.0
+        self._panel_force = 0.0
+        self._panel_last_idx = None
+        # прозрачность списка сообщений
+        self._list_view = None
+        self._list_on = None
+        # переключатель на панели
+        self._hooked = {}
+        self._hook_time = 0.0
+        self._noted_frag = ""
+        self._noted_msg = None
+        gen = self._gen
+        run_on_ui_thread(lambda: self._tick(gen), 500)
+        self._load_cache()
+
+    def on_plugin_unload(self):
+        self._gen += 1
+        run_on_ui_thread(self._detach)
+
+    # ----- настройки -----
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="BackLyrics"),
+            Switch(
+                key="enabled",
+                text="Плагин включён",
+                default=True,
+                subtext="Работает, когда в чате играет музыка из плеера Telegram.",
+                icon="msg_settings",
+            ),
+            Switch(
+                key="lyrics_mode",
+                text="Текст вместо обоев",
+                default=True,
+                subtext="Тот же переключатель: просто нажми на панель плеера вверху чата.",
+                icon="msg_photo_settings",
+            ),
+            Input(
+                key="hold_ms",
+                text="Удержание панели, мс",
+                default="2000",
+                subtext="Удержание панели плеера открывает сам плеер (обычное нажатие переключает фон).",
+                icon="msg_timer",
+            ),
+            Selector(
+                key="layer",
+                text="Положение текста",
+                default=1,
+                items=["Под сообщениями", "Поверх всего"],
+                icon="msg_photo_settings",
+            ),
+            Divider(text="Если под сообщениями текста не видно, выбери «Поверх всего»."),
+            Switch(
+                key="dim",
+                text="Затемнять обои под текстом",
+                default=True,
+                subtext="Когда включён текст, обои скрываются тёмной подложкой.",
+                icon="msg_theme",
+            ),
+            Switch(
+                key="panel_lyrics",
+                text="Текст в панели плеера",
+                default=True,
+                subtext="Вместо названия трека вверху чата показывается текущая строка.",
+                icon="msg_text",
+            ),
+            Switch(
+                key="panel_in_list",
+                text="Строка в панели на списке чатов",
+                default=True,
+                subtext="Та же замена названия строкой песни на главном экране со списком чатов.",
+                icon="msg_text",
+            ),
+            Input(
+                key="msg_alpha",
+                text="Непрозрачность сообщений, %",
+                default="45",
+                subtext="Когда включён текст, сообщения становятся прозрачнее. 100 = не менять.",
+                icon="msg_photo_settings",
+            ),
+            Switch(
+                key="anim",
+                text="Плавные переходы",
+                default=True,
+                subtext="Строки, фон и сообщения появляются и меняются плавно.",
+                icon="msg_theme",
+            ),
+            Selector(
+                key="fill_mode",
+                text="Как загорается строка",
+                default=1,
+                items=["По словам", "По буквам плавно", "Сразу целиком"],
+                icon="msg_text",
+            ),
+            Switch(
+                key="status",
+                text="Диагностические уведомления",
+                default=False,
+                subtext="Уведомления снизу и подсказки на фоне (поиск, не найден, ошибка). Обычно выключено.",
+                icon="msg_info",
+            ),
+            Input(
+                key="offset_ms",
+                text="Сдвиг, мс",
+                default="0",
+                subtext="Плюс: строки появляются раньше. Минус: позже.",
+                icon="msg_timer",
+            ),
+            Input(
+                key="size",
+                text="Размер текста",
+                default="22",
+                subtext="Размер активной строки, остальные чуть меньше.",
+                icon="msg_text",
+            ),
+            Selector(
+                key="palette",
+                text="Цвет текста",
+                default=0,
+                items=["✏️ Свой (HEX ниже)"] + [name for name, _ in PALETTE],
+                icon="msg_theme",
+            ),
+            Input(
+                key="color",
+                text="Свой цвет (HEX)",
+                default="#FFFFFF",
+                subtext="Работает, когда в палитре выбран «Свой». Например #FFFFFF.",
+                icon="msg_theme",
+            ),
+            Switch(
+                key="glow",
+                text="Свечение",
+                default=False,
+                subtext="Загоревшиеся буквы светятся, тусклые почти нет.",
+                icon="msg_theme",
+            ),
+            Selector(
+                key="glow_power",
+                text="Сила свечения",
+                default=1,
+                items=["Мягкое", "Среднее", "Яркое"],
+                icon="msg_theme",
+            ),
+            Selector(
+                key="glow_color",
+                text="Цвет свечения",
+                default=0,
+                items=["Как у текста"] + [name for name, _ in PALETTE],
+                icon="msg_theme",
+            ),
+            Switch(
+                key="interludes",
+                text="Точки на проигрышах",
+                default=True,
+                subtext="Во вступлении и долгих паузах показываются «● ● ●». Действует со следующего трека.",
+                icon="msg_text",
+            ),
+            Text(
+                text="Очистить сохранённые тексты",
+                subtext="Найденные тексты хранятся на телефоне и открываются без сети.",
+                icon="msg_delete",
+                on_click=self._on_clear_cache,
+            ),
+            Text(
+                text="Скопировать диагностику",
+                subtext="Скопирует отчёт о состоянии плагина, его можно вставить в чат.",
+                icon="msg_copy",
+                on_click=self._on_diag_click,
+            ),
+            Text(text="Текст берётся из LRCLIB (lrclib.net). Если синхронного текста нет, фон останется пустым."),
+        ]
+
+    # настройки читаем раз в секунду, а не на каждом тике
+    def _refresh_cfg(self):
+        now = time.monotonic()
+        if now - self._cfg_time < 1.0:
+            return
+        self._cfg_time = now
+        cfg = {}
+        for k, d in DEFAULTS.items():
+            cfg[k] = self.get_setting(k, d)
+        self._cfg = cfg
+
+    def _s(self, key, default=None):
+        if key in self._cfg:
+            return self._cfg[key]
+        return DEFAULTS.get(key, default)
+
+    def _info(self, text: str):
+        try:
+            if self._s("status", False):
+                BulletinHelper.show_info(text)
+        except Exception:
+            pass
+
+    def _toggle(self):
+        now = bool(self._s("lyrics_mode", True))
+        self.set_setting("lyrics_mode", not now)
+        self._cfg["lyrics_mode"] = not now
+        self._info("BackLyrics: текст песни на фоне" if not now else "BackLyrics: обои")
+
+    # ----- диагностика -----
+
+    def _load_cache(self):
+        try:
+            path = _cache_path()
+        except Exception as e:
+            self._disk_error = repr(e)[:120]
+            return
+        self._disk_path = path
+        gen = self._gen
+
+        def work():
+            items = _load_disk(path)
+
+            def done():
+                if gen != self._gen:
+                    return
+                pending = dict(self._disk)  # найденное, пока файл читался
+                items.update(pending)
+                self._disk = items
+                self._disk_ready = True
+                if pending:
+                    self._disk_write()
+
+            run_on_ui_thread(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _disk_put(self, key, lines):
+        if not self._disk_path or self._disk.get(key) == lines:
+            return
+        self._disk.pop(key, None)
+        self._disk[key] = lines
+        while len(self._disk) > DISK_LIMIT:
+            self._disk.pop(next(iter(self._disk)))  # самый старый
+        if self._disk_ready:  # пока файл не прочитан, писать нельзя: затрём сохранённое
+            self._disk_write()
+
+    def _disk_write(self):
+        path, snap = self._disk_path, dict(self._disk)
+        self._disk_seq += 1
+        seq = self._disk_seq
+
+        def work():
+            try:
+                _save_disk(path, snap, seq)
+            except Exception as e:
+                self._disk_error = repr(e)[:120]
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_clear_cache(self, view):
+        self._disk, self._cache = {}, {}
+        if self._disk_path:
+            self._disk_ready = True
+            self._disk_write()
+        try:
+            BulletinHelper.show_info("BackLyrics: сохранённые тексты удалены")
+        except Exception:
+            pass
+
+    def _on_diag_click(self, view):
+        try:
+            copy_to_clipboard(self._diag())
+        except Exception as e:
+            self._info(f"BackLyrics: не удалось скопировать {e!r}")
+
+    def _diag(self) -> str:
+        live = self._paint is not None and self._paint.live
+        rows = [
+            f"BackLyrics {__version__}",
+            f"cfg={self._cfg}",
+            f"status={self._status} lines={len(self._lines)} track={self._track_key}",
+            f"hooked={len(self._hooked)} errors={self._err_count} frag={self._noted_frag} delay={self._delay}",
+            f"spans={'live' if live else 'setText'} cache={len(self._cache)} resumed={_app_resumed()}",
+            f"last_err={self._last_err}",
+            f"экраны, которые видел плагин: {self._screens}",
+            f"на диске текстов: {len(self._disk)} готов={self._disk_ready} ошибка={self._disk_error}",
+            f"fetch_errors={self._fetch_errors} retry_n={self._retry_n} fetch_id={self._fetch_id} "
+            f"loading_for={max(0.0, time.monotonic() - self._fetch_started):.0f}s hooked_ids={sorted(self._hooked)}",
+            f"panel={'yes' if self._panel is not None else 'None'} hidden={len(self._panel_hidden)} "
+            f"tv={'yes' if self._panel_tv is not None else 'None'} active={self._panel_active}",
+        ]
+        try:
+            if self._root is not None:
+                o = self._root
+                rows.append(f"overlay {int(o.getWidth())}x{int(o.getHeight())} {self._pos_info}")
+                rows.append("host children:")
+                rows.append(_dump_children(self._host))
+                skip = {int(self._root.hashCode())}
+                rows.append("texts in chat (без сообщений):")
+                for t in _walk_texts(self._host, skip)[:25]:
+                    par = t.getParent()
+                    pname = _class_name(par).split(".")[-1] if par is not None else "?"
+                    rows.append(f"  [{pname}] {str(t.getText())[:40]!r} alpha={float(t.getAlpha())}")
+            else:
+                rows.append("overlay=None")
+        except Exception as e:
+            rows.append(f"diag error {e!r}")
+        if self._snap:
+            age = max(0.0, time.monotonic() - self._snap_at)
+            rows.append(f"--- снимок чата, {age:.0f} с назад (в настройках слой и панель сняты) ---")
+            rows.append(self._snap)
+            rows.append("нажатие повешено (последнее известное): " + repr(self._hook_info))
+        else:
+            rows.append("снимка чата нет: панель ещё не искалась. Открой чат с играющей музыкой, подожди 5 секунд "
+                        "и сними отчёт снова")
+        return "\n".join(rows)
+
+    # ----- главный цикл -----
+
+    def _safe(self, fn, *args):
+        """Панель, нажатие и прозрачность второстепенны: их сбой не должен останавливать показ текста."""
+        try:
+            return fn(*args)
+        except Exception as e:
+            self._err_tick = True
+            self._err_count += 1
+            self._last_err = f"{getattr(fn, '__name__', '?')}: " + traceback.format_exc()[-600:]
+            if self._err_count <= 2:
+                self._info(f"BackLyrics: ошибка {e!r}"[:200])
+            return None
+
+    def _smooth_pos(self, reported: int, paused: bool) -> int:
+        """Telegram отдаёт позицию рывками: между отсчётами двигаем её по своим часам,
+        а на каждом новом отсчёте мягко подтягиваем (перемотку ловим резким скачком)."""
+        now = time.monotonic()
+        if paused or self._anchor is None:
+            self._anchor = (float(reported), now)
+            self._last_rep = reported
+            return reported
+        if reported != self._last_rep:
+            a_pos, a_t = self._anchor
+            extrap = a_pos + (now - a_t) * 1000.0
+            err = reported - extrap
+            new_pos = float(reported) if abs(err) > 400 else extrap + err * 0.3
+            self._anchor = (new_pos, now)
+            self._last_rep = reported
+        a_pos, a_t = self._anchor
+        return int(a_pos + min(now - a_t, 1.5) * 1000.0)
+
+    def _tick(self, gen: int):
+        if gen != self._gen:
+            return
+        self._delay = IDLE_MS
+        self._err_tick = False
+        try:
+            # тг свёрнут: рисовать некому, а опрос плеера и обход вью — чистый расход
+            if not _app_resumed():
+                self._delay = BACKGROUND_MS
+            else:
+                self._refresh_cfg()
+                self._update()
+                # счётчик гасит повтор одного и того же бабла: сбрасываем только
+                # когда тик правда прошёл целиком, иначе _safe показывал бы его каждый раз
+                if not self._err_tick:
+                    self._err_count = 0
+        except Exception as e:
+            self._err_count += 1
+            self._last_err = traceback.format_exc()[-700:]
+            if self._err_count <= 2:
+                self._info(f"BackLyrics: ошибка {e!r}"[:200])
+            try:
+                self.logger.error(f"lyrics tick failed: {e!r}")
+            except Exception:
+                pass
+        run_on_ui_thread(lambda: self._tick(gen), int(self._delay))
+
+    def _track_info(self, mo):
+        """Название и артист стоят в Java разбора атрибутов документа — читаем их
+        только при смене трека.
+
+        Опознаём трек по id сообщения, диалога и документа. Id документа здесь
+        обязателен: плагины внешнего плеера (Music Player Actions) собирают
+        синтетические MessageObject с одним и тем же id сообщения и dialogId = 0,
+        так что по ним одним смена трека не видна. Раз в секунду перечитываем в
+        любом случае — на случай, если совпало и это (локальные файлы)."""
+        now = time.monotonic()
+        try:
+            doc = mo.getDocument()
+            key = (int(mo.getId()), int(mo.getDialogId()), int(doc.id) if doc is not None else 0)
+        except Exception:
+            key = None
+        if (key is None or key != self._mo_key or not self._title
+                or now - self._mo_time > TRACK_RECHECK_S):
+            self._mo_key = key
+            self._mo_time = now
+            self._title = str(mo.getMusicTitle() or "")
+            self._artist = str(mo.getMusicAuthor() or "")
+            self._dur = int(mo.getDuration())
+        return self._title, self._artist, self._dur
+
+    def _update(self):
+        if not self._s("enabled", True):
+            self._hide()
+            self._delay = IDLE_MS * 2
+            return
+
+        mc = MediaController.getInstance()
+        mo = mc.getPlayingMessageObject()
+        if mo is None:
+            self._mo_key = None
+            self._title = ""
+            self._hide()
+            return
+        if not mo.isMusic():
+            self._mo_key = None
+            if self._noted_msg != "notmusic":
+                self._noted_msg = "notmusic"
+                self._info("BackLyrics: играет не музыка (голосовое или видео)")
+            self._hide()
+            return
+
+        self._noted_msg = None
+        title, artist, dur = self._track_info(mo)
+        key = f"{artist}|{title}|{dur}"
+        if key != self._track_key:
+            self._start_fetch(key, artist, title, dur)
+        elif self._status == "error" and time.monotonic() >= self._retry_at:
+            self._run_fetch(key, artist, title, dur)  # сеть подвела: пробуем снова
+        elif (self._status == "loading"
+              and time.monotonic() - self._fetch_started > FETCH_STUCK_S
+              and not self._fetch_alive()):
+            self._run_fetch(key, artist, title, dur)  # поток пропал, ответа не будет
+
+        if not self._ensure_host(get_last_fragment()):
+            self._delay = NO_CHAT_MS  # открыт не чат: почти ничего не делаем
+            return
+        in_chat = self._in_chat
+        if not in_chat and not (self._s("panel_lyrics", True) and self._s("panel_in_list", True)):
+            self._hide()  # на списке чатов нужна только строка в панели, а она выключена
+            self._delay = NO_CHAT_MS
+            return
+        # панель ищем и без текста, и в режиме обоев: строка в ней появится сразу,
+        # как только найдётся текст. Если строка в панели выключена — искать незачем
+        if self._s("panel_lyrics", True):
+            self._safe(self._track_panel, title, artist)
+        if in_chat:  # нажатие для переключения фона только в чате, в списке оно открывает плеер
+            self._safe(self._maybe_hook)
+
+        if not self._s("lyrics_mode", True):
+            self._hide()
+            self._delay = PAUSED_MS
+            return
+
+        if self._status != "ok" or not self._lines or self._lines_key != key:
+            if in_chat and self._s("status", False):
+                label = f"{artist} — {title}"
+                if self._status == "loading":
+                    self._show_text(f"BackLyrics: ищу текст…\n{label}")
+                elif self._status == "error":
+                    self._show_text(f"BackLyrics: нет связи с LRCLIB, повторяю\n{label}")
+                else:
+                    self._show_text(f"BackLyrics: синхронный текст не найден\n{label}")
+            else:
+                self._hide()
+            self._delay = PAUSED_MS
+            return
+
+        if in_chat and not self._ensure_overlay():
+            self._delay = PAUSED_MS
+            return
+
+        try:
+            paused = bool(mc.isMessagePaused())
+        except Exception:
+            paused = False
+        try:
+            reported = int(float(mo.audioProgress) * dur * 1000)
+        except Exception:
+            reported = int(mo.audioProgressSec) * 1000
+        pos_ms = self._smooth_pos(reported, paused) + _to_int(self._s("offset_ms", "0"))
+
+        idx = bisect_right(self._times, pos_ms) - 1
+        p = 1.0
+        if idx >= 0:
+            start = self._times[idx]
+            span = (self._times[idx + 1] - start) if idx + 1 < len(self._times) else 4000
+            fill = max(400.0, span * 0.9)  # дозаполняем чуть раньше следующей строки
+            p = min(1.0, max(0.0, (pos_ms - start) / fill))
+
+        if in_chat:
+            self._render(idx, p)
+        self._safe(self._update_panel, title, artist, idx, p)
+
+        mode = _to_int(self._s("fill_mode", 1), 1)
+        self._delay = PAUSED_MS if paused else (ACTIVE_LETTER_MS if mode == 1 else ACTIVE_WORD_MS)
+
+    # ----- поиск текста -----
+
+    def _start_fetch(self, key, artist, title, dur):
+        self._track_key = key
+        self._restore_panel()
+        self._remove_panel_tv()  # до обнуления _panel, иначе старый TextView остаётся в панели
+        self._panel, self._panel_hidden, self._panel_time = None, [], 0.0
+        self._info(f"BackLyrics: ищу текст — {artist} / {title}")
+        self._lines, self._times = [], []
+        self._structure = None
+        self._retry_n = 0
+        self._anchor = None
+        hit = self._cache.get(key)
+        if hit is not None:
+            lines, ts = hit
+            if lines or time.monotonic() - ts < 600:  # «не найдено» помним 10 минут
+                self._apply(key, lines, [])
+                return
+        saved = self._disk.get(key)
+        if saved:  # уже слушали: текст есть на телефоне, сеть не нужна
+            self._apply(key, saved, [])
+            return
+        self._run_fetch(key, artist, title, dur)
+
+    def _fetch_alive(self) -> bool:
+        thread = self._fetch_thread
+        return thread is not None and thread.is_alive()
+
+    def _run_fetch(self, key, artist, title, dur):
+        self._status = "loading"
+        self._fetch_id += 1
+        self._fetch_started = time.monotonic()
+        fid, gen = self._fetch_id, self._gen
+        deadline = self._fetch_started + FETCH_BUDGET_S
+
+        def cancelled():
+            # бюджет тоже здесь: иначе шесть вариантов по два запроса с таймаутом 8 с
+            # держали бы поток полторы минуты, а сверху падал бы ещё один
+            return (fid != self._fetch_id or key != self._track_key
+                    or time.monotonic() > deadline)
+
+        def work():
+            try:
+                lines, errors = find_lyrics(artist, title, dur, cancelled)
+            except Exception as e:
+                lines, errors = None, [repr(e)[:80]]
+            if lines is None and not errors and time.monotonic() > deadline:
+                errors = ["timeout"]  # не «текста нет», а не успели: повторим с задержкой
+            run_on_ui_thread(lambda: self._apply(key, lines, errors, fid, gen))
+
+        # свой поток: общая очередь Telegram однопоточная, и один медленный запрос
+        # блокировал бы поиск для всех следующих песен
+        self._fetch_thread = threading.Thread(target=work, daemon=True)
+        self._fetch_thread.start()
+
+    def _remember(self, key, lines):
+        if len(self._cache) >= CACHE_LIMIT:
+            for old in list(self._cache)[: len(self._cache) - CACHE_LIMIT + 1]:
+                self._cache.pop(old, None)
+        self._cache[key] = (lines, time.monotonic())
+        if lines:  # «не найдено» на диск не пишем: в базе могут добавить
+            self._safe(self._disk_put, key, lines)
+
+    def _apply(self, key, lines, errors=None, fid=None, gen=None):
+        if gen is not None and gen != self._gen:
+            return  # плагин успели выгрузить, пока поток ходил в сеть
+        if fid is not None and fid != self._fetch_id:  # ответ устаревшего запроса
+            if lines:
+                self._remember(key, lines)
+            return
+        if key != self._track_key:
+            if lines:
+                self._remember(key, lines)
+            return
+        self._fetch_errors = errors or []
+        if lines:
+            self._remember(key, lines)
+            shown = _with_interludes(lines) if self._s("interludes", True) else lines
+            self._lines = shown
+            self._times = [t for t, _ in shown]
+            self._lines_key = key
+            self._status = "ok"
+            self._info("BackLyrics: текст найден")
+        elif errors:
+            # сеть или сервер подвели: это не «текста нет», запоминать нельзя, повторим позже
+            self._status = "error"
+            delay = (5.0, 15.0, 45.0, 120.0)[min(self._retry_n, 3)]
+            self._retry_n += 1
+            self._retry_at = time.monotonic() + delay
+            self._info("BackLyrics: нет связи с LRCLIB, повторю")
+        else:
+            self._remember(key, None)
+            self._lines, self._times = [], []
+            self._status = "notfound"
+            self._info("BackLyrics: текст не найден")
+
+    # ----- нажатие на панель плеера -----
+
+    def _maybe_hook(self):
+        now = time.monotonic()
+        if now - self._hook_time < 2.0:
+            return
+        self._hook_time = now
+        targets = []
+        if self._panel is not None:
+            targets.append(_panel_root(self._panel))
+        if not self._hooked and self._host is not None and self._panel is None:
+            # панель по тексту не нашлась: пробуем повесить на панели по имени класса
+            targets.extend(_find_views(self._host, CONTEXT_VIEW))
+        added = False
+        for v in targets:
+            h = int(v.hashCode())
+            if h in self._hooked:
+                continue
+            try:
+                listener = _make_hold_listener(self)
+                v.setOnTouchListener(listener)
+            except Exception as e:
+                self._last_err = "hook: " + traceback.format_exc()[-500:]
+                self._info(f"BackLyrics: не удалось повесить нажатие {e!r}")
+                self._hook_time = now + 60.0  # не долбим ошибку каждую секунду
+                break
+            self._hooked[h] = (v, listener)
+            added = True
+        if added:
+            self._hook_info = [_chain(v, 3) for v, _ in self._hooked.values()]
+            self._info("BackLyrics: нажми на панель плеера, чтобы переключить фон")
+
+    def _unhook(self):
+        """Слушатель держит ссылку на плагин: оставить его на чужой вьюхе нельзя."""
+        for v, _ in self._hooked.values():
+            try:
+                v.setOnTouchListener(None)
+            except Exception:
+                pass
+        self._hooked = {}
+
+    # ----- слой на фоне чата -----
+
+    def _ensure_host(self, frag) -> bool:
+        """Подходящий экран: чат (фон, панель) или список чатов (только панель плеера).
+        Чужой экран — отпускаем вьюхи: иначе держим всю его иерархию."""
+        name = "None" if frag is None else _class_name(frag)
+        self._screen_name = name
+        if name not in self._screens:  # какие экраны плагин видел: нужно для диагностики
+            self._screens.append(name)
+            del self._screens[:-8]
+        in_chat = name == CHAT_CLASS
+        if not in_chat and not _is_list_screen(name):
+            if name != self._noted_frag:
+                self._noted_frag = name
+                self._info(f"BackLyrics: открыт экран {name}, не чат")
+            if self._host is not None:
+                self._detach()
+            return False
+        host = frag.getFragmentView()
+        if host is None:
+            return False
+        if self._host is not None and (self._host is not host or in_chat != self._in_chat):
+            self._detach()
+        self._host = host
+        self._in_chat = in_chat
+        return True
+
+    def _ensure_overlay(self) -> bool:
+        """Слой создаём лениво: пока текст не показывают, вью в чате быть не должно."""
+        host = self._host
+        if host is None:
+            return False
+        layer = _to_int(self._s("layer", 1), 1)
+        if self._root is not None and self._layer_used == layer:
+            return True
+        self._remove_overlay()
+        ctx = host.getContext()
+        root = FrameLayout(ctx)
+        root.setClickable(False)
+        root.setFocusable(False)
+        scrim = View(ctx)
+        text = TextView(ctx)
+        text.setGravity(Gravity.CENTER)
+        pad = _dp(24.0)
+        text.setPadding(pad, pad, pad, pad)
+        text.setClickable(False)
+        text.setFocusable(False)
+        root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        root.addView(text, FrameLayout.LayoutParams(-1, -1))
+
+        # слой 0: прямо под списком сообщений, выше обоев; слой 1: поверх всего
+        n = int(host.getChildCount())
+        pos = -1
+        for i in range(n):
+            if _contains_recycler(host.getChildAt(i)):
+                pos = i
+                break
+        if pos < 0:
+            pos = 1 if n > 1 else 0  # 0 обычно занят обоями
+        if layer == 1:
+            pos = n
+        host.addView(root, pos, FrameLayout.LayoutParams(-1, -1))
+        self._root, self._scrim, self._text = root, scrim, text
+        self._paint = _Painter(text)
+        self._layer_used = layer
+        self._pos_info = f"позиция {pos} из {n}"
+        self._structure, self._shown, self._last_idx = None, False, None
+        return True
+
+    def _remove_overlay(self):
+        try:
+            if self._root is not None and self._host is not None:
+                self._host.removeView(self._root)
+        except Exception:
+            pass
+        if self._paint is not None:
+            self._paint.drop()
+        self._root = self._scrim = self._text = self._paint = None
+        self._layer_used = None
+        self._structure, self._shown, self._last_idx = None, False, None
+
+    def _detach(self):
+        try:
+            self._restore_panel()
+            self._remove_panel_tv()
+            self._panel, self._panel_hidden = None, []
+            self._panel_time, self._panel_retry_at = 0.0, 0.0  # на новом экране ищем панель сразу
+            self._panel_state, self._panel_key, self._panel_last_idx = None, None, None
+            if self._list_view is not None and self._list_on is not None:
+                self._list_view.animate().cancel()
+                self._list_view.setAlpha(1.0)
+        except Exception:
+            pass
+        self._list_view, self._list_on = None, None
+        self._unhook()
+        self._remove_overlay()
+        self._host = None
+
+    def _hide(self):
+        self._safe(self._restore_panel)
+        self._safe(self._apply_list_alpha, False)
+        if self._root is None or self._structure == "hidden":
+            return
+        self._structure = "hidden"
+        self._paint_key = None
+        self._shown = False
+        self._last_idx = None
+        self._text.animate().cancel()
+        self._paint.set_text(SpannableStringBuilder())
+        if self._s("anim", True):
+            self._scrim.animate().cancel()
+            self._scrim.animate().alpha(0.0).setDuration(200).start()
+        else:
+            self._scrim.setAlpha(0.0)
+
+    def _show_text(self, msg: str):
+        if not self._ensure_overlay():
+            return
+        self._safe(self._restore_panel)
+        self._safe(self._apply_list_alpha, False)
+        state = ("text", msg)
+        if state == self._structure:
+            return
+        self._structure = state
+        self._paint_key = None
+        self._shown = False
+        self._last_idx = None
+        self._scrim.animate().cancel()
+        self._scrim.setAlpha(0.0)
+        self._text.animate().cancel()
+        self._text.setAlpha(1.0)
+        self._text.setTranslationY(0.0)
+        self._text.setTextColor(_argb(190, 255, 255, 255))
+        self._text.setTextSize(14.0)
+        self._safe(self._apply_glow, self._text, (0.0, ""))
+        self._paint.set_text(SpannableStringBuilder(msg))
+
+    def _build_block(self, lo, hi, idx, size, rgb, inline):
+        """Блок строк целиком. inline — цвета текущей строки, если живых спанов нет."""
+        r, g, b = rgb
+        sb = SpannableStringBuilder()
+        base = 0
+        for i in range(lo, hi):
+            text = self._lines[i][1] or "♪"
+            current = i == idx
+            px = _dp(size + (4.0 if current else -2.0))
+            start = sb.length()
+            sb.append(text)
+            end = sb.length()
+            if current:
+                base = start
+                if inline:
+                    for argb, s0, e0 in inline:
+                        sb.setSpan(ForegroundColorSpan(argb), start + s0, start + e0, FLAG)
+                sb.setSpan(StyleSpan(Typeface.BOLD), start, end, FLAG)
+            else:
+                alpha = max(40, 150 - 35 * (abs(i - idx) - 1))
+                sb.setSpan(ForegroundColorSpan(_argb(alpha, r, g, b)), start, end, FLAG)
+            sb.setSpan(AbsoluteSizeSpan(int(px), False), start, end, FLAG)
+            sb.append("\n\n")
+        return sb, base
+
+    def _render(self, idx: int, p: float = 1.0):
+        if self._root is None:
+            return
+        self._safe(self._apply_list_alpha, True)
+        size = _to_float(self._s("size", "22"), 22.0)
+        color = self._text_color()
+        glow = self._glow_spec()
+        dim = bool(self._s("dim", True))
+        mode = _to_int(self._s("fill_mode", 1), 1)
+        if mode == 2:  # сразу целиком
+            p, mode = 1.0, 1
+
+        lo = max(0, idx - HALF_BEFORE)
+        hi = min(len(self._lines), idx + HALF_AFTER + 1)
+        structure = (idx, lo, hi, size, color, glow, dim, mode, self._track_key)
+        rebuild = structure != self._structure
+        cur = (self._lines[idx][1] or "♪") if idx >= 0 else ""
+        if rebuild:
+            # суррогатные пары ищем один раз на строку, а не на кадр
+            self._cur_wide = any(ord(ch) > 0xFFFF for ch in cur)
+
+        rgb = _parse_color(color)
+        runs, key = _line_runs(cur, p, rgb, mode, self._cur_wide)
+        if not rebuild and key == self._paint_key:
+            return  # ни строка, ни «загоревшаяся» часть не поменялись
+
+        first = not self._shown
+        line_changed = idx != self._last_idx
+        self._paint_key = key
+
+        if not rebuild and self._paint.recolor(runs, self._cur_base):
+            return  # цвета сменились без setText и перевёрстки блока
+
+        self._structure = structure
+        self._shown, self._last_idx = True, idx
+        if dim and self._layer_used == 0:
+            self._scrim.setBackgroundColor(_argb(205, 0, 0, 0))
+        else:
+            self._scrim.setBackgroundColor(0)
+
+        self._safe(self._apply_glow, self._text, glow)
+        inline = runs if self._paint.supported is False else None
+        sb, base = self._build_block(lo, hi, idx, size, rgb, inline)
+        self._cur_base = base
+        self._paint.set_text(sb)
+        if inline is None and runs and not self._paint.recolor(runs, base):
+            # живых спанов на этом устройстве нет — собираем блок с цветами внутри
+            sb, base = self._build_block(lo, hi, idx, size, rgb, runs)
+            self._cur_base = base
+            self._paint.set_text(sb)
+
+        if self._s("anim", True):
+            if first:  # фон и текст плавно проявляются
+                self._scrim.animate().cancel()
+                self._scrim.setAlpha(0.0)
+                self._scrim.animate().alpha(1.0).setDuration(250).start()
+                self._text.animate().cancel()
+                self._text.setAlpha(0.0)
+                self._text.setTranslationY(float(_dp(14.0)))
+                self._text.animate().alpha(1.0).translationY(0.0).setDuration(320).start()
+            elif line_changed:  # новая строка выезжает снизу
+                self._text.animate().cancel()
+                self._text.setAlpha(0.55)
+                self._text.setTranslationY(float(_dp(size * 1.8)))
+                self._text.animate().alpha(1.0).translationY(0.0).setDuration(300).start()
+        elif first or line_changed:
+            self._scrim.setAlpha(1.0)
+            self._text.setAlpha(1.0)
+            self._text.setTranslationY(0.0)
+
+    # ----- цвет и свечение -----
+
+    def _text_color(self) -> str:
+        i = _to_int(self._s("palette", 0), 0)
+        if 1 <= i <= len(PALETTE):
+            return PALETTE[i - 1][1]
+        return str(self._s("color", "#FFFFFF"))
+
+    def _glow_spec(self):
+        """(радиус в dp, HEX) или (0, "") — когда свечение выключено."""
+        if not self._s("glow", False):
+            return 0.0, ""
+        power = max(0, min(2, _to_int(self._s("glow_power", 1), 1)))
+        i = _to_int(self._s("glow_color", 0), 0)
+        color = PALETTE[i - 1][1] if 1 <= i <= len(PALETTE) else self._text_color()
+        return GLOW_RADIUS[power], color
+
+    def _apply_glow(self, tv, spec, scale: float = 1.0):
+        radius, color = spec
+        if not radius:
+            tv.setShadowLayer(0.0, 0.0, 0.0, 0)
+            return
+        r, g, b = _parse_color(color)
+        # цвет тени непрозрачный: Android берёт прозрачность у букв, поэтому
+        # горящие буквы светятся ярко, а тусклые еле-еле
+        tv.setShadowLayer(float(_dp(radius * scale)), 0.0, 0.0, _argb(255, r, g, b))
+
+    # ----- прозрачность сообщений -----
+
+    def _apply_list_alpha(self, on: bool):
+        pct = _to_float(self._s("msg_alpha", "45"), 45.0)
+        want = int(round(max(10.0, min(100.0, pct)))) if (on and self._layer_used == 0) else None
+        if want == 100:
+            want = None
+        if want == self._list_on or self._host is None:
+            return
+        if self._list_view is None:
+            lists = _collect(self._host, RV, 2)
+            if not lists:
+                return
+            self._list_view = max(lists, key=lambda v: int(v.getWidth()) * int(v.getHeight()))
+        target = want / 100.0 if want else 1.0
+        self._list_view.animate().cancel()
+        if self._s("anim", True):
+            self._list_view.animate().alpha(target).setDuration(250).start()
+        else:
+            self._list_view.setAlpha(target)
+        self._list_on = want
+
+    # ----- строка в панели плеера -----
+
+    def _remove_panel_tv(self):
+        """Снимаем по настоящему родителю: _panel к этому моменту мог уже смениться."""
+        tv = self._panel_tv
+        if tv is not None:
+            try:
+                parent = tv.getParent()
+                if parent is not None:
+                    parent.removeView(tv)
+            except Exception:
+                pass
+        if self._panel_paint is not None:
+            self._panel_paint.drop()
+        self._panel_tv = None
+        self._panel_paint = None
+        self._panel_state = None
+        self._panel_key = None
+
+    def _restore_panel(self):
+        if not self._panel_active:
+            return
+        self._panel_active = False
+        anim = self._s("anim", True)
+        for t in self._panel_hidden:
+            try:
+                t.animate().cancel()
+                if anim:
+                    t.animate().alpha(1.0).setDuration(200).start()
+                else:
+                    t.setAlpha(1.0)
+            except Exception:
+                pass
+        if self._panel_tv is not None:
+            try:
+                self._panel_tv.animate().cancel()
+                self._panel_tv.setVisibility(View.GONE)
+            except Exception:
+                pass
+        self._panel_state = None
+        self._panel_key = None
+        self._panel_last_idx = None
+
+    def _track_panel(self, title: str, artist: str):
+        """Находим панель всегда, пока играет музыка: нажатие на неё должно работать и без текста."""
+        if self._host is None:
+            return
+        now = time.monotonic()
+        gap = now - self._panel_time
+        if (self._panel is None and gap > 2.0) or gap > 3.0:
+            self._panel_time = now
+            self._locate_panel(title, artist)
+
+    def _locate_panel(self, title: str, artist: str):
+        """Ищем панель по тексту: TextView с названием или артистом, внутри ближайший FrameLayout.
+        Сначала — внутри самой панели плеера, затем (если не нашли) по всему окну."""
+        names_n = {_norm(title), _norm(artist)} - {""}
+        if self._panel is not None and self._panel_hidden:
+            try:  # панель та же, тексты те же: пересканировать не нужно
+                if _attached(self._panel) and any(
+                    _name_match(str(t.getText()), names_n) for t in self._panel_hidden
+                ):
+                    return
+            except Exception:
+                pass
+        skip = set()
+        if self._root is not None:
+            skip.add(int(self._root.hashCode()))
+        if self._panel_tv is not None:
+            skip.add(int(self._panel_tv.hashCode()))
+
+        def match(texts):
+            container, found = None, []
+            for t in texts:
+                if not _name_match(str(t.getText()), names_n):
+                    continue
+                c = _container_of(t)
+                if c is None:
+                    continue
+                if container is None:
+                    container = c
+                if int(c.hashCode()) == int(container.hashCode()):
+                    found.append(t)
+            return container, found
+
+        roots = [v for v, _ in self._hooked.values() if _attached(v)]
+        if not roots:
+            roots = _find_views(self._host, CONTEXT_VIEW, 3 if self._in_chat else 9)
+        texts = []
+        for r in roots:
+            texts.extend(_walk_texts(r, skip, 4))
+        container, found = match(texts)
+
+        wide = None
+        if container is None and time.monotonic() >= self._panel_retry_at:
+            # обход всего окна на глубину 10 — самое дорогое место плагина: только если
+            # панель не нашлась обычным путём (в том числе когда нашлись чужие панели с текстом)
+            # сначала от самого экрана (на главном панель спрятана глубоко внутри страницы со вкладками),
+            # включая нестандартные текстовые вью
+            wide = _walk_texts(self._host, skip, 14, True)
+            container, found = match(wide)
+            if container is None:
+                try:
+                    root = self._host.getRootView()  # панель может лежать вне view экрана
+                except Exception:
+                    root = None
+                if root is not None:
+                    more = _walk_texts(root, skip, 10)
+                    container, found = match(more)
+                    wide = wide + more
+            if container is None:
+                # панель пропала: полный обход окна дорогой, повторим не сразу
+                self._panel_retry_at = time.monotonic() + PANEL_MISS_S
+        if container is not None:
+            # название и артист могут лежать в разных вью, а видимый текст не совпадать с найденным
+            # (например, склеенный «артист - трек» лежит скрытым): берём все видимые тексты панели
+            root = _panel_root(container)
+            if root is not container and _is_kind(root, FL):
+                try:
+                    rw = max(1, int(root.getWidth()))
+                    hidden = []
+                    for t in _walk_texts(root, skip, 6, True):
+                        txt = str(t.getText()).strip()
+                        if not txt:
+                            continue
+                        if _name_match(txt, names_n) or (int(t.getVisibility()) == 0 and int(t.getWidth()) >= rw * 0.2):
+                            hidden.append(t)
+                    if hidden:
+                        container, found = root, hidden
+                except Exception:
+                    pass
+        if container is not None or wide is not None:
+            self._safe(self._record_snapshot, title, artist, container, found, wide)
+
+        old = int(self._panel.hashCode()) if self._panel is not None else None
+        same_texts = ([int(t.hashCode()) for t in found]
+                      == [int(t.hashCode()) for t in self._panel_hidden])
+        if container is None or old != int(container.hashCode()) or not same_texts:
+            # вернуть яркость прежним текстам обязательно до подмены списка:
+            # иначе название хоста осталось бы прозрачным навсегда,
+            # а новое не погасло бы — _panel_active уже стоит
+            self._restore_panel()
+        if container is None or old != int(container.hashCode()):
+            self._remove_panel_tv()
+        self._panel, self._panel_hidden = container, found
+
+    def _record_snapshot(self, title, artist, container, found, wide):
+        """Снимок чата для диагностики: плагин снимает слой и панель, когда чат закрыт,
+        и отчёт из настроек иначе видел бы пустоту."""
+        rows = [f"трек: {artist!r} / {title!r}", f"экран: {self._screen_name}"]
+        if container is not None:
+            rows.append("панель найдена: " + _chain(container, 5))
+            rows.append("корень панели: " + _chain(_panel_root(container), 2))
+            try:
+                gl, gt, gr, gb, gs, gn = self._panel_geometry(container, found)
+                rows.append(
+                    f"контейнер {int(container.getWidth())}x{int(container.getHeight())}, "
+                    f"поля л/в/п/н={gl}/{gt}/{gr}/{gb}, шрифт={gs:.0f}px, строк={gn}")
+            except Exception as e:
+                rows.append(f"геометрия: {e!r}")
+            rows.append("прячем в панели: " + repr([str(t.getText())[:60] for t in found]))
+            now = time.monotonic()
+            rid = int(container.hashCode())
+            if rid != self._tree_for or now - self._tree_at > 30.0:
+                top_layout = None
+                v = container
+                for _ in range(8):
+                    try:
+                        v = v.getParent()
+                    except Exception:
+                        v = None
+                    if v is None:
+                        break
+                    if "TopPanel" in _class_name(v):
+                        top_layout = v
+                        break
+                parts = ["дерево панели:"] + _dump_tree(container, 3, 0, [], 45)
+                if top_layout is not None:
+                    parts += ["дерево верхней панели чата:"] + _dump_tree(top_layout, 4, 0, [], 70)
+                self._tree = "\n".join(parts)
+                self._tree_for, self._tree_at = rid, now
+            rows.append(self._tree)
+        else:
+            rows.append("панель НЕ найдена")
+            rows.append("дети окна чата:")
+            rows.append(_dump_children(self._host))
+            rows.append("дерево экрана (без списков):")
+            rows.append("\n".join(_dump_tree(self._host, 7, 0, [], 120)))
+        if wide is not None and container is None:
+            rows.append("тексты окна (без сообщений):")
+            for t in wide[:30]:
+                rows.append(f"  [{_chain(t.getParent(), 3)}] {str(t.getText())[:40]!r} vis={int(t.getVisibility())}")
+        self._snap = "\n".join(rows)
+        self._snap_at = time.monotonic()
+
+    def _panel_geometry(self, container, tvs):
+        """Поля и шрифт, чтобы строка легла ровно на место прежних надписей (в координатах панели)."""
+        left, top, right, bottom = 0, 0, _dp(130.0), 0
+        size_px, max_lines = 0.0, 1
+        try:
+            width, height = int(container.getWidth()), int(container.getHeight())
+            shown = [t for t in tvs if _visible_in(container, t)] or list(tvs)
+            rects = [r for r in (_rect_in(container, t) for t in shown) if r]
+            if width > 0 and height > 0 and rects:
+                l = min(r[0] for r in rects)
+                t0 = min(r[1] for r in rects)
+                b0 = max(r[3] for r in rects)
+                left, top, bottom = max(0, l), max(0, t0), max(0, height - b0)
+                hid = {int(t.hashCode()) for t in tvs}
+                limit = None
+                for c in _children(container):  # кнопки справа от надписей
+                    if int(c.hashCode()) in hid or int(c.getVisibility()) != 0:
+                        continue
+                    cl, cw, ch = int(c.getLeft()), int(c.getWidth()), int(c.getHeight())
+                    if cw <= 0 or ch <= 0 or cw > width // 2 or cl < l + _dp(40.0):
+                        continue
+                    limit = cl if limit is None else min(limit, cl)
+                if limit is not None:
+                    right = int(min(max(_dp(8.0), width - limit + _dp(4.0)), width * 0.6))
+                size_px = 0.0
+                for t in sorted(shown, key=lambda x: int(x.getVisibility())):  # шрифт берём у видимой надписи
+                    try:
+                        v = float(t.getTextSize())
+                    except Exception:
+                        continue
+                    if v > 0:
+                        size_px = v
+                        break
+                if size_px > 0 and (b0 - t0) >= size_px * 2.0:
+                    max_lines = 2
+        except Exception:
+            pass
+        return left, top, right, bottom, size_px, max_lines
+
+    def _make_panel_tv(self):
+        panel = self._panel
+        tv = TextView(panel.getContext())
+        tv.setGravity(Gravity.CENTER_VERTICAL | Gravity.START)
+        left, top, right, bottom, size_px, max_lines = self._panel_geometry(panel, self._panel_hidden)
+        if size_px > 0:
+            tv.setTextSize(0, size_px)  # 0 = пиксели: шрифт как у названия
+        else:
+            tv.setTextSize(14.0)
+        tv.setMaxLines(max_lines)
+        try:
+            tv.setEllipsize(TextUtils.TruncateAt.END)
+        except Exception:
+            pass
+        tv.setClickable(False)
+        tv.setFocusable(False)
+        lp = FrameLayout.LayoutParams(-1, -1)
+        lp.setMargins(left, top, right, bottom)
+        panel.addView(tv, lp)
+        self._panel_tv = tv
+        self._panel_paint = _Painter(tv)
+
+    def _update_panel(self, title: str, artist: str, idx: int, p: float):
+        if not self._s("panel_lyrics", True) or self._host is None or idx < 0:
+            self._restore_panel()
+            return
+        now = time.monotonic()
+        if self._panel is None:
+            return
+        if self._panel_tv is None:
+            self._make_panel_tv()
+
+        anim = self._s("anim", True)
+        if not self._panel_active:
+            self._panel_active = True
+            self._panel_since = now
+            self._panel_force = now
+            for t in self._panel_hidden:  # название и артист плавно гаснут
+                t.animate().cancel()
+                if anim:
+                    t.animate().alpha(0.0).setDuration(200).start()
+                else:
+                    t.setAlpha(0.0)
+        elif now - self._panel_since > 0.4 and now - self._panel_force > FORCE_ALPHA_S:
+            self._panel_force = now
+            for t in self._panel_hidden:  # Telegram может вернуть им яркость
+                t.setAlpha(0.0)
+
+        mode = _to_int(self._s("fill_mode", 1), 1)
+        if mode == 2:
+            p, mode = 1.0, 1
+        text = self._lines[idx][1] or "♪"
+        color = self._text_color()
+        glow = self._glow_spec()
+        state = (idx, mode, color, glow, self._track_key)
+        rebuild = state != self._panel_state
+        if rebuild:
+            self._panel_wide = any(ord(ch) > 0xFFFF for ch in text)
+
+        runs, key = _line_runs(text, p, _parse_color(color), mode, self._panel_wide)
+        if not rebuild and key == self._panel_key:
+            return
+        self._panel_key = key
+
+        paint = self._panel_paint
+        if not rebuild and paint.recolor(runs, 0):
+            return
+
+        first = self._panel_state is None
+        self._panel_state = state
+        self._safe(self._apply_glow, self._panel_tv, glow, 0.5)
+        inline = runs if paint.supported is False else None
+        paint.set_text(_panel_block(text, inline))
+        if inline is None and runs and not paint.recolor(runs, 0):
+            paint.set_text(_panel_block(text, runs))
+        tv = self._panel_tv
+        tv.setVisibility(View.VISIBLE)
+        if idx != self._panel_last_idx or first:
+            self._panel_last_idx = idx
+            tv.animate().cancel()
+            if anim:
+                tv.setAlpha(0.0)
+                tv.setTranslationY(float(_dp(8.0)))
+                tv.animate().alpha(1.0).translationY(0.0).setDuration(240).start()
+            else:
+                tv.setAlpha(1.0)
+                tv.setTranslationY(0.0)
